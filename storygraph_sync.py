@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -22,6 +23,23 @@ def parse_args():
     parser.add_argument("--book", help="Only process books matching this title substring")
     parser.add_argument("--force", action="store_true", help="Evaluate even if percentage is unchanged")
     parser.add_argument("--state-file", help="Override STATE_FILE path")
+    parser.add_argument("--cookie-file", help="Override COOKIE_FILE path")
+    parser.add_argument(
+        "--reset-cookies",
+        action="store_true",
+        help="Discard persisted cookie jar and re-seed from .env cookies.",
+    )
+    parser.add_argument(
+        "--heartbeat",
+        action="store_true",
+        help="Ping StoryGraph even when no reading progress changed to keep session cookies fresh.",
+    )
+    parser.add_argument(
+        "--heartbeat-hours",
+        type=float,
+        default=None,
+        help="Automatically run a keep-alive heartbeat if no StoryGraph request occurred in N hours (default: 24).",
+    )
     parser.add_argument(
         "--debug-shelf",
         action="store_true",
@@ -43,6 +61,12 @@ def parse_args():
 
 def get_config(args):
     load_dotenv(args.env_file)
+    state_file = args.state_file or os.getenv("STATE_FILE", "storygraph_sync_state.json")
+    default_cookie_file = os.path.join(os.path.dirname(state_file) or ".", "sg_cookies.json")
+
+    hb_env = os.getenv("HEARTBEAT_HOURS", "24")
+    hb_hours = args.heartbeat_hours if args.heartbeat_hours is not None else float(hb_env)
+
     config = {
         "cp_url": os.getenv("CROSSPOINT_URL", "http://localhost:8080").rstrip("/"),
         "cp_user": args.user or os.getenv("CROSSPOINT_USER"),
@@ -50,7 +74,11 @@ def get_config(args):
         "sg_user": os.getenv("STORYGRAPH_USER"),
         "sg_session": os.getenv("STORYGRAPH_SESSION_COOKIE"),
         "sg_remember": os.getenv("STORYGRAPH_REMEMBER_TOKEN"),
-        "state_file": args.state_file or os.getenv("STATE_FILE", "storygraph_sync_state.json"),
+        "state_file": state_file,
+        "cookie_file": args.cookie_file or os.getenv("COOKIE_FILE", default_cookie_file),
+        "reset_cookies": args.reset_cookies,
+        "heartbeat": args.heartbeat,
+        "heartbeat_hours": hb_hours,
         "dry_run": not args.live,
         "book_filter": args.book.lower() if args.book else None,
         "force": args.force,
@@ -114,7 +142,10 @@ def load_state(state_file):
             raw = json.load(f)
         migrated = {}
         for k, v in raw.items():
-            migrated[k] = v if isinstance(v, dict) else {"percentage": v}
+            if k == "_meta":
+                migrated[k] = v
+            else:
+                migrated[k] = v if isinstance(v, dict) else {"percentage": v}
         return migrated
     return {}
 
@@ -123,12 +154,15 @@ def save_state(state_file, state, dry_run=False):
     if dry_run:
         print(f"[DRY-RUN] Skipping write to {state_file}.")
         return
+    parent = os.path.dirname(state_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(state_file, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
     print(f"[SAVED] Updated {state_file}.")
 
 
-def build_sg_session(session_cookie, remember_token=None):
+def build_sg_session(session_cookie, remember_token=None, cookie_file=None, reset_cookies=False):
     session = requests.Session()
     session.headers.update({
         "User-Agent": (
@@ -137,10 +171,67 @@ def build_sg_session(session_cookie, remember_token=None):
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     })
-    session.cookies.set("_story_graph_session", session_cookie, domain="app.thestorygraph.com")
-    if remember_token:
-        session.cookies.set("remember_user_token", remember_token, domain="app.thestorygraph.com")
+
+    loaded_from_disk = False
+    if cookie_file and not reset_cookies and os.path.exists(cookie_file):
+        try:
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                saved_cookies = json.load(f)
+            for c in saved_cookies:
+                session.cookies.set(
+                    c["name"],
+                    c["value"],
+                    domain=c.get("domain", "app.thestorygraph.com"),
+                    path=c.get("path", "/"),
+                )
+            if saved_cookies:
+                loaded_from_disk = True
+        except Exception as exc:
+            print(f"[WARN] Could not load persisted cookies from {cookie_file}: {exc}")
+
+    if not loaded_from_disk:
+        session.cookies.set("_story_graph_session", session_cookie, domain="app.thestorygraph.com", path="/")
+        if remember_token:
+            session.cookies.set("remember_user_token", remember_token, domain="app.thestorygraph.com", path="/")
+
     return session
+
+
+def persist_sg_cookies(session, cookie_file, dry_run=False):
+    if not cookie_file:
+        return
+    if dry_run:
+        print(f"[DRY-RUN] Skipping cookie jar write to {cookie_file}.")
+        return
+
+    parent = os.path.dirname(cookie_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    serialized = [
+        {
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": c.path,
+            "expires": c.expires,
+        }
+        for c in session.cookies
+    ]
+    with open(cookie_file, "w", encoding="utf-8") as f:
+        json.dump(serialized, f, indent=2)
+
+
+def run_heartbeat(session, sg_user):
+    """Performs a lightweight GET to StoryGraph to trigger sliding cookie renewal."""
+    target = f"{SG_BASE}/currently-reading/{sg_user}" if sg_user else f"{SG_BASE}/"
+    resp = session.get(target, timeout=15)
+    if "users/sign_in" in resp.url:
+        raise RuntimeError(
+            "StoryGraph session expired (redirected to sign-in). Refresh .env cookies and run with --reset-cookies."
+        )
+    resp.raise_for_status()
+    return resp.status_code
 
 
 def extract_books_from_html(html):
@@ -175,7 +266,9 @@ def fetch_currently_reading(session, sg_user, debug=False):
     shelf_url = f"{SG_BASE}/currently-reading/{sg_user}"
     resp = session.get(shelf_url, timeout=15)
     if "users/sign_in" in resp.url:
-        raise RuntimeError("StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env.")
+        raise RuntimeError(
+            "StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env and pass --reset-cookies."
+        )
     resp.raise_for_status()
 
     books = extract_books_from_html(resp.text)
@@ -212,7 +305,9 @@ def find_storygraph_book(session, shelf_books, title, author):
     clean_query = f"{normalize_title(title)} {author or ''}".strip()
     resp = session.get(f"{SG_BASE}/browse", params={"search_term": clean_query}, timeout=15)
     if "users/sign_in" in resp.url:
-        raise RuntimeError("StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env.")
+        raise RuntimeError(
+            "StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env and pass --reset-cookies."
+        )
     if resp.ok:
         search_books = extract_books_from_html(resp.text)
         match = pick_best_match(title, search_books, threshold=0.70)
@@ -240,7 +335,10 @@ def dump_progress_widget_html(soup, html_text):
                 continue
             print(f"     <{el.name}> text={text!r} attrs={el.attrs}")
 
-    pattern = re.compile(r"(/[^\s\x27\x22<>]*(?:progress|read_status|read-status|journal)[^\s\x27\x22<>]*)", re.I)
+    pattern = re.compile(
+        r"[\x27\x22](/[^\x27\x22]*(?:progress|read_status|read-status|journal)[^\x27\x22]*)[\x27\x22]",
+        re.I,
+    )
     for m in pattern.finditer(html_text):
         print(f"     Inline URL match: {m.group(1)}")
 
@@ -250,7 +348,9 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
     book_url = f"{SG_BASE}/books/{book_id}"
     resp = session.get(book_url, timeout=15)
     if "users/sign_in" in resp.url:
-        raise RuntimeError("StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env.")
+        raise RuntimeError(
+            "StoryGraph redirected to sign-in. Refresh STORYGRAPH_SESSION_COOKIE in .env and pass --reset-cookies."
+        )
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -376,13 +476,18 @@ def main():
     mode_label = "DRY-RUN" if cfg["dry_run"] else "LIVE"
     print(f"=== CrossPoint -> StoryGraph Sync [{mode_label}] (user: {cfg['cp_user']}) ===")
 
-    sg_session = build_sg_session(cfg["sg_session"], cfg["sg_remember"])
-    shelf_books, shelf_html = fetch_currently_reading(sg_session, cfg["sg_user"], debug=cfg["debug_shelf"])
+    sg_session = build_sg_session(
+        cfg["sg_session"],
+        cfg["sg_remember"],
+        cookie_file=cfg["cookie_file"],
+        reset_cookies=cfg["reset_cookies"],
+    )
 
+    # Identify which books actually have pending updates before hitting StoryGraph
+    pending_items = []
     for item in items:
         doc_hash = item["document"]
         title = item.get("title")
-        author = item.get("author")
         pct_int = round(item.get("percentage", 0) * 100)
 
         if not title:
@@ -399,6 +504,42 @@ def main():
             print(f" - Unchanged: '{title}' ({pct_int}%)")
             continue
 
+        pending_items.append((item, pct_int, entry))
+
+    meta = state.get("_meta", {})
+    last_sg_touch = float(meta.get("last_sg_activity", 0))
+    now_ts = time.time()
+    hours_since_touch = (now_ts - last_sg_touch) / 3600.0 if last_sg_touch else float("inf")
+
+    need_heartbeat = cfg["heartbeat"] or (
+        cfg["heartbeat_hours"] > 0 and hours_since_touch >= cfg["heartbeat_hours"]
+    )
+
+    if not pending_items and not need_heartbeat and not cfg["debug_shelf"]:
+        print("No progress changes and heartbeat interval not reached. Exiting cleanly.")
+        return
+
+    touched_sg = False
+    state_dirty = False
+    shelf_books = []
+    shelf_html = ""
+
+    # Only fetch Currently Reading shelf if at least one pending book has no cached sg_id (or --debug-shelf)
+    needs_shelf_lookup = cfg["debug_shelf"] or any(
+        not entry.get("sg_id") for _, _, entry in pending_items
+    )
+    if needs_shelf_lookup:
+        shelf_books, shelf_html = fetch_currently_reading(
+            sg_session, cfg["sg_user"], debug=cfg["debug_shelf"]
+        )
+        touched_sg = True
+
+    for item, pct_int, entry in pending_items:
+        doc_hash = item["document"]
+        title = item.get("title")
+        author = item.get("author")
+        last_synced = entry.get("percentage")
+
         print(f"\n[UPDATE] '{title}' by {author or 'Unknown'}: {last_synced}% -> {pct_int}%")
 
         if entry.get("sg_id"):
@@ -411,6 +552,7 @@ def main():
             }
         else:
             match = find_storygraph_book(sg_session, shelf_books, title, author)
+            touched_sg = True
 
         if not match:
             print(f"   [WARN] No match found on StoryGraph for '{title}'.")
@@ -430,6 +572,7 @@ def main():
                     shelf_html=shelf_html,
                     debug_form=cfg["debug_form"],
                 )
+                touched_sg = True
                 if verified:
                     print(f"   [LIVE] Updated & verified {pct_int}% on StoryGraph (HTTP {status_code}).")
                 else:
@@ -448,8 +591,25 @@ def main():
             "sg_url": match["url"],
             "percentage": pct_int,
         }
+        state_dirty = True
 
-    save_state(cfg["state_file"], state, cfg["dry_run"])
+    if not touched_sg and need_heartbeat:
+        try:
+            hb_status = run_heartbeat(sg_session, cfg["sg_user"])
+            touched_sg = True
+            print(f"[HEARTBEAT] Keep-alive GET succeeded (HTTP {hb_status}).")
+        except Exception as exc:
+            print(f"[ERROR] Heartbeat failed: {exc}")
+
+    if touched_sg:
+        persist_sg_cookies(sg_session, cfg["cookie_file"], dry_run=cfg["dry_run"])
+        if not cfg["dry_run"]:
+            meta["last_sg_activity"] = now_ts
+            state["_meta"] = meta
+            state_dirty = True
+
+    if state_dirty:
+        save_state(cfg["state_file"], state, cfg["dry_run"])
 
 
 if __name__ == "__main__":
