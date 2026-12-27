@@ -1,6 +1,6 @@
 # CrossPoint to StoryGraph Sync
 
-Automatically syncs reading progress for a single CrossPoint Sync user (`chris`) to The StoryGraph using browser session cookies. Books already matching the saved percentage in `storygraph_sync_state.json` are skipped without contacting StoryGraph.
+Automatically syncs reading progress for a single CrossPoint Sync user to The StoryGraph using browser session cookies. Books already matching the saved percentage in `storygraph_sync_state.json` are skipped without contacting StoryGraph.
 
 ## Folder Layout
 ```text
@@ -19,7 +19,7 @@ Automatically syncs reading progress for a single CrossPoint Sync user (`chris`)
 1. **Configure `.env`:**
    ```env
    CROSSPOINT_URL=http://crosspoint-sync:8080
-   CROSSPOINT_USER=chris
+   CROSSPOINT_USER=user
    CROSSPOINT_PASS=your-crosspoint-password
    STORYGRAPH_USER=your_storygraph_username
    STORYGRAPH_SESSION_COOKIE=your_session_cookie
