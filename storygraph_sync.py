@@ -382,6 +382,7 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
     if csrf_token:
         headers["X-CSRF-Token"] = csrf_token
 
+    status_extra = {"read_status[status]": "read"} if pct_int >= 100 else {}
     attempts = [
         (
             f"{SG_BASE}/update-progress.js",
@@ -390,6 +391,7 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
                 "book_id": book_id,
                 "progress_number": str(pct_int),
                 "progress_type": "percentage",
+                **status_extra,
             },
         ),
         (
@@ -399,6 +401,7 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
                 "book_id": book_id,
                 "read_status[progress_number]": str(pct_int),
                 "read_status[progress_type]": "percentage",
+                **status_extra,
             },
         ),
         (
@@ -408,6 +411,7 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
                 "book_id": book_id,
                 "read_status[progress_number]": str(pct_int),
                 "read_status[progress_type]": "percentage",
+                **status_extra,
             },
         ),
     ]
@@ -422,9 +426,30 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
                     "authenticity_token": csrf_token or "",
                     "read_status[progress_number]": str(pct_int),
                     "read_status[progress_type]": "percentage",
+                    **status_extra,
                 },
             ),
         )
+
+    if pct_int >= 100:
+        attempts.extend([
+            (
+                f"{SG_BASE}/update-status",
+                {
+                    "authenticity_token": csrf_token or "",
+                    "book_id": book_id,
+                    "status": "read",
+                },
+            ),
+            (
+                f"{SG_BASE}/read_statuses",
+                {
+                    "authenticity_token": csrf_token or "",
+                    "read_status[book_id]": book_id,
+                    "read_status[status]": "read",
+                },
+            ),
+        ])
 
     last_status = None
     for endpoint, payload in attempts:
@@ -440,7 +465,10 @@ def push_storygraph_progress(session, book_id, pct_int, shelf_html="", debug_for
 
         if post_resp.ok:
             verify_resp = session.get(book_url, timeout=15)
-            if f"{pct_int}%" in verify_resp.text:
+            if pct_int >= 100:
+                if re.search(r">\s*read\s*<", verify_resp.text, re.I) and "currently reading" not in verify_resp.text.lower():
+                    return post_resp.status_code, True
+            elif f"{pct_int}%" in verify_resp.text:
                 return post_resp.status_code, True
 
     return last_status, False
@@ -488,7 +516,10 @@ def main():
     for item in items:
         doc_hash = item["document"]
         title = item.get("title")
-        pct_int = round(item.get("percentage", 0) * 100)
+        status_str = str(item.get("status", "")).lower()
+        is_finished = bool(item.get("finished") or status_str in {"finished", "read", "completed"})
+        raw_pct = 100 if is_finished else round(item.get("percentage", 0) * 100)
+        pct_int = min(100, max(0, raw_pct))
 
         if not title:
             print(f" - Skipping {doc_hash[:8]}... (no title metadata)")
